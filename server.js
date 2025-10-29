@@ -4,49 +4,53 @@ const axios = require('axios');
 const { createCanvas } = require('canvas');
 const fs = require('fs');
 const path = require('path');
-require('dotenv').config();
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+
+require('dotenv').config();
 
 // Middleware
 app.use(express.json());
 app.use(express.static('cache'));
 
-// Database connection
+// Database connection - using Railpack environment variables
 let db;
-const initializeDB = async () => {
-    try {
-        db = await mysql.createConnection({
-            host: process.env.DB_HOST || 'localhost',
-            user: process.env.DB_USER || 'root',
-            password: process.env.DB_PASSWORD || '',
-            database: process.env.DB_NAME || 'country_currency_db'
-        });
 
-        // Create tables if they don't exist
-        await db.execute(`
-            CREATE TABLE IF NOT EXISTS countries (
-                id INT AUTO_INCREMENT PRIMARY KEY,
-                name VARCHAR(255) NOT NULL UNIQUE,
-                capital VARCHAR(255),
-                region VARCHAR(255),
-                population BIGINT NOT NULL,
-                currency_code VARCHAR(10),
-                exchange_rate DECIMAL(15, 6),
-                estimated_gdp DECIMAL(20, 2),
-                flag_url TEXT,
-                last_refreshed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-            )
-        `);
-        
-        console.log('✅ Database connected and initialized');
-        return true;
-    } catch (error) {
-        console.error('❌ Database connection failed:', error.message);
-        throw error;
+const initializeDB = async () => {
+  try {
+    // ✅ Ensure DATABASE_URL exists
+    if (!process.env.MYSQL_PUBLIC_URL) {
+      throw new Error('DATABASE_URL is missing from environment variables');
+    }
+
+    console.log('Connecting to database...');
+    db = await mysql.createConnection(process.env.MYSQL_PUBLIC_URL);
+
+    // ✅ Create the countries table if it doesn’t exist
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS countries (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        name VARCHAR(255) NOT NULL UNIQUE,
+        capital VARCHAR(255),
+        region VARCHAR(255),
+        population BIGINT NOT NULL,
+        currency_code VARCHAR(10),
+        exchange_rate DECIMAL(15, 6),
+        estimated_gdp DECIMAL(20, 2),
+        flag_url TEXT,
+        last_refreshed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+      )
+    `);
+
+    console.log('✅ Database connected and initialized');
+    return db;
+  } catch (error) {
+    console.error('❌ Database connection failed:', error.message);
+        // Don't throw error - allow app to start without DB for demo
+        return false;
     }
 };
 
@@ -90,6 +94,11 @@ const fetchCountries = async () => {
 // Generate summary image
 const generateSummaryImage = async () => {
     try {
+        if (!db) {
+            console.log('❌ Database not available for image generation');
+            return;
+        }
+
         const canvas = createCanvas(800, 600);
         const ctx = canvas.getContext('2d');
 
@@ -163,6 +172,10 @@ const generateSummaryImage = async () => {
 // POST /countries/refresh - Refresh all countries data
 app.post('/countries/refresh', async (req, res) => {
     try {
+        if (!db) {
+            return res.status(503).json({ error: 'Database not available' });
+        }
+
         console.log('🔄 Starting countries refresh...');
         const [exchangeRates, countriesData] = await Promise.all([
             fetchExchangeRates(),
@@ -235,6 +248,10 @@ app.post('/countries/refresh', async (req, res) => {
 // GET /countries - Get all countries with filters
 app.get('/countries', async (req, res) => {
     try {
+        if (!db) {
+            return res.status(503).json({ error: 'Database not available' });
+        }
+
         let query = 'SELECT * FROM countries WHERE 1=1';
         const params = [];
 
@@ -273,6 +290,10 @@ app.get('/countries', async (req, res) => {
 // GET /countries/:name - Get specific country
 app.get('/countries/:name', async (req, res) => {
     try {
+        if (!db) {
+            return res.status(503).json({ error: 'Database not available' });
+        }
+
         const [countries] = await db.execute(
             'SELECT * FROM countries WHERE LOWER(name) = LOWER(?)',
             [req.params.name]
@@ -292,6 +313,10 @@ app.get('/countries/:name', async (req, res) => {
 // DELETE /countries/:name - Delete country
 app.delete('/countries/:name', async (req, res) => {
     try {
+        if (!db) {
+            return res.status(503).json({ error: 'Database not available' });
+        }
+
         const [result] = await db.execute(
             'DELETE FROM countries WHERE LOWER(name) = LOWER(?)',
             [req.params.name]
@@ -311,6 +336,14 @@ app.delete('/countries/:name', async (req, res) => {
 // GET /status - Get API status
 app.get('/status', async (req, res) => {
     try {
+        if (!db) {
+            return res.json({
+                total_countries: 0,
+                last_refreshed_at: null,
+                database: 'unavailable'
+            });
+        }
+
         const [[countResult]] = await db.execute('SELECT COUNT(*) as total FROM countries');
         const [[lastRefresh]] = await db.execute(
             'SELECT last_refreshed_at FROM countries ORDER BY last_refreshed_at DESC LIMIT 1'
@@ -318,7 +351,8 @@ app.get('/status', async (req, res) => {
 
         res.json({
             total_countries: countResult.total,
-            last_refreshed_at: lastRefresh ? lastRefresh.last_refreshed_at : null
+            last_refreshed_at: lastRefresh ? lastRefresh.last_refreshed_at : null,
+            database: 'connected'
         });
     } catch (error) {
         console.error('❌ Status error:', error);
@@ -342,7 +376,8 @@ app.get('/health', (req, res) => {
     res.json({ 
         status: 'OK', 
         timestamp: new Date().toISOString(),
-        database: db ? 'Connected' : 'Disconnected'
+        database: db ? 'Connected' : 'Disconnected',
+        environment: process.env.NODE_ENV || 'development'
     });
 });
 
@@ -350,6 +385,8 @@ app.get('/health', (req, res) => {
 app.get('/', (req, res) => {
     res.json({
         message: 'Country Currency & Exchange API',
+        status: 'Running',
+        database: db ? 'Connected' : 'Disconnected',
         endpoints: {
             'POST /countries/refresh': 'Refresh countries data',
             'GET /countries': 'Get all countries (with filters: region, currency, sort)',
@@ -358,15 +395,21 @@ app.get('/', (req, res) => {
             'GET /status': 'Get API status',
             'GET /countries/image': 'Get summary image',
             'GET /health': 'Health check'
+        },
+        example_queries: {
+            'Filter by region': '/countries?region=Africa',
+            'Filter by currency': '/countries?currency=USD',
+            'Sort by GDP': '/countries?sort=gdp_desc'
         }
     });
 });
 
-// Handle 404 errors - FIXED VERSION
+// Handle 404 errors
 app.use((req, res) => {
     res.status(404).json({ 
         error: 'Endpoint not found',
         available_endpoints: [
+            'GET /',
             'POST /countries/refresh',
             'GET /countries',
             'GET /countries/:name', 
@@ -392,10 +435,11 @@ const startServer = async () => {
     try {
         await initializeDB();
         app.listen(PORT, () => {
-            console.log(`🚀 Server running on http://localhost:${PORT}`);
-            console.log(`📊 Database: ${process.env.DB_NAME || 'country_currency_db'}`);
+            console.log(`🚀 Server running on port ${PORT}`);
             console.log(`📍 Environment: ${process.env.NODE_ENV || 'development'}`);
+            console.log(`📊 Database: ${db ? 'Connected' : 'Disconnected'}`);
             console.log('\n📋 Available endpoints:');
+            console.log('   GET  / - API documentation');
             console.log('   POST /countries/refresh - Refresh data');
             console.log('   GET  /countries - Get all countries');
             console.log('   GET  /countries/:name - Get specific country');
@@ -406,11 +450,11 @@ const startServer = async () => {
         });
     } catch (error) {
         console.error('💥 Failed to start server:', error.message);
-        console.log('\n🔧 Troubleshooting tips:');
-        console.log('   1. Check if MySQL is running');
-        console.log('   2. Verify database credentials in .env file');
-        console.log('   3. Ensure database exists');
-        process.exit(1);
+        // Start server even if DB fails for demo purposes
+        app.listen(PORT, () => {
+            console.log(`🚀 Server running on port ${PORT} (without database)`);
+            console.log('⚠️  Database connection failed, but API will work for non-DB endpoints');
+        });
     }
 };
 
